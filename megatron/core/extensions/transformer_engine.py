@@ -2832,6 +2832,15 @@ class TEDotProductAttention(te.pytorch.DotProductAttention):
         self.kept_packed_seq_params.discard("cp_scatter_cache")
         # Runtime groups belong to MCore layout conversion and CP binding, not TE's forward API.
         self.kept_packed_seq_params.difference_update({"cp_group", "local_cp_size", "tp_cp_group"})
+        # GDN CPU mirrors & pre-validation tags are MCore/FLA-only and must not be forwarded to TE.
+        self.kept_packed_seq_params.difference_update(
+            {
+                "cu_seqlens_q_cpu",
+                "cu_seqlens_kv_cpu",
+                "gdn_validated_cp_size",
+                "gdn_validated_total_seq_len",
+            }
+        )
 
         if get_te_version() < PkgVersion("2.2.0"):
             self.kept_packed_seq_params.discard("pad_between_seqs")

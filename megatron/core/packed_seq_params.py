@@ -35,6 +35,12 @@ class PackedSeqParams:
     tokens_per_sample: int = None
     pad_between_seqs: bool = None
     cp_scatter_cache: object = None
+    # Optional CPU mirrors of physical cu_seqlens for zero-D2H GDN/FLA validation & CUDA graphs.
+    cu_seqlens_q_cpu: Tensor | None = None
+    cu_seqlens_kv_cpu: Tensor | None = None
+    # Pre-validated GDN boundary signature set by validate_and_prepare_gdn_packed_params().
+    gdn_validated_cp_size: int | None = None
+    gdn_validated_total_seq_len: int | None = None
 
     def __post_init__(self):
         """Pre-compute seq_idx for Mamba mixer CUDA graph compatibility.
@@ -112,3 +118,70 @@ def resolve_tp_cp_group(
         )
         return packed_seq_params.tp_cp_group
     return static_tp_cp_group
+
+
+def validate_and_prepare_gdn_packed_params(
+    packed_seq_params: PackedSeqParams,
+    total_seq_len: int,
+    cp_size: int = 1,
+) -> PackedSeqParams:
+    """Validate packed THD cu_seqlens once on CPU outside CUDA graph capture.
+
+    Populates ``cu_seqlens_q_cpu``, ``cu_seqlens_kv_cpu``, ``gdn_validated_cp_size``, and
+    ``gdn_validated_total_seq_len`` so downstream GDN layers and FLA kernels avoid repeated
+    per-layer synchronous D2H transfers (121/step on 24-layer Qwen3.5 GDN).
+    """
+    if packed_seq_params.qkv_format != "thd":
+        return packed_seq_params
+
+    cu_q = (
+        packed_seq_params.cu_seqlens_q_padded
+        if packed_seq_params.cu_seqlens_q_padded is not None
+        else packed_seq_params.cu_seqlens_q
+    )
+    cu_kv = (
+        packed_seq_params.cu_seqlens_kv_padded
+        if packed_seq_params.cu_seqlens_kv_padded is not None
+        else packed_seq_params.cu_seqlens_kv
+    )
+    if cu_q is None or cu_kv is None:
+        raise ValueError("GDN packed sequence validation requires non-None cu_seqlens_q and cu_seqlens_kv.")
+
+    cu_q_cpu = packed_seq_params.cu_seqlens_q_cpu
+    if cu_q_cpu is None or cu_q_cpu.device.type != "cpu":
+        cu_q_cpu = cu_q.detach().cpu().contiguous()
+    else:
+        cu_q_cpu = cu_q_cpu.detach().contiguous()
+
+    cu_kv_cpu = packed_seq_params.cu_seqlens_kv_cpu
+    if cu_kv_cpu is None or cu_kv_cpu.device.type != "cpu":
+        cu_kv_cpu = cu_q_cpu if cu_kv is cu_q else cu_kv.detach().cpu().contiguous()
+    else:
+        cu_kv_cpu = cu_kv_cpu.detach().contiguous()
+
+    for name, cu_cpu in (("cu_seqlens_q", cu_q_cpu), ("cu_seqlens_kv", cu_kv_cpu)):
+        total_cu = int(cu_cpu[-1].item())
+        if total_cu != total_seq_len:
+            raise ValueError(
+                f"GDN: {name}[-1]={total_cu} does not match total_sequence_length={total_seq_len}."
+            )
+        seq_lengths = cu_cpu[1:] - cu_cpu[:-1]
+        if bool((seq_lengths % cp_size != 0).any()):
+            raise ValueError(
+                f"All per-sequence lengths in cu_seqlens must be divisible by cp_size={cp_size}, "
+                f"but got lengths: {seq_lengths.tolist()}"
+            )
+
+    assert torch.equal(cu_q_cpu, cu_kv_cpu), (
+        "Currently only support cu_seqlens_q equals to cu_seqlens_kv, "
+        f"but got {cu_q_cpu=} and {cu_kv_cpu=}"
+    )
+    assert cu_q_cpu.shape[0] - 1 > 0, (
+        f"Number of packed sequences must be greater than 0, but got {cu_q_cpu=}"
+    )
+
+    packed_seq_params.cu_seqlens_q_cpu = cu_q_cpu
+    packed_seq_params.cu_seqlens_kv_cpu = cu_kv_cpu
+    packed_seq_params.gdn_validated_cp_size = int(cp_size)
+    packed_seq_params.gdn_validated_total_seq_len = int(total_seq_len)
+    return packed_seq_params

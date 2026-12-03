@@ -252,13 +252,22 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
                 not self.config.deterministic_mode
             ), "Packed sequence does not support deterministic mode."
 
-            # Resolve cu_seqlens with alignment padding handling.
+            cu_seqlens_q_cpu = getattr(packed_seq_params, "cu_seqlens_q_cpu", None)
+            cu_seqlens_kv_cpu = getattr(packed_seq_params, "cu_seqlens_kv_cpu", None)
+            prevalidated = (
+                getattr(packed_seq_params, "gdn_validated_cp_size", None) == cp_size
+                and getattr(packed_seq_params, "gdn_validated_total_seq_len", None) == seq_len
+            )
+
+            # Resolve cu_seqlens with alignment padding handling (zero-D2H when CPU-prevalidated).
             cu_seqlens_q = self._resolve_cu_seqlens(
                 packed_seq_params.cu_seqlens_q_padded,
                 packed_seq_params.cu_seqlens_q,
                 seq_len,
                 "cu_seqlens_q",
                 cp_size=cp_size,
+                cu_seqlens_cpu=cu_seqlens_q_cpu,
+                prevalidated=prevalidated,
             )
             cu_seqlens_kv = self._resolve_cu_seqlens(
                 packed_seq_params.cu_seqlens_kv_padded,
@@ -266,11 +275,25 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
                 seq_len,
                 "cu_seqlens_kv",
                 cp_size=cp_size,
+                cu_seqlens_cpu=cu_seqlens_kv_cpu,
+                prevalidated=prevalidated,
             )
-            assert torch.equal(cu_seqlens_q, cu_seqlens_kv), (
-                "Currently only support cu_seqlens_q equals to cu_seqlens_kv, "
-                f"but got {cu_seqlens_q=} and {cu_seqlens_kv=}"
-            )
+            if not prevalidated:
+                if (
+                    cu_seqlens_q_cpu is not None
+                    and cu_seqlens_kv_cpu is not None
+                    and cu_seqlens_q_cpu.device.type == "cpu"
+                    and cu_seqlens_kv_cpu.device.type == "cpu"
+                ):
+                    assert torch.equal(cu_seqlens_q_cpu, cu_seqlens_kv_cpu), (
+                        "Currently only support cu_seqlens_q equals to cu_seqlens_kv, "
+                        f"but got {cu_seqlens_q_cpu=} and {cu_seqlens_kv_cpu=}"
+                    )
+                elif cu_seqlens_q is not cu_seqlens_kv:
+                    assert torch.equal(cu_seqlens_q, cu_seqlens_kv), (
+                        "Currently only support cu_seqlens_q equals to cu_seqlens_kv, "
+                        f"but got {cu_seqlens_q=} and {cu_seqlens_kv=}"
+                    )
             num_packed_seqs = cu_seqlens_q.shape[0] - 1
             assert num_packed_seqs > 0, (
                 "Number of packed sequences must be greater than 0, "
@@ -279,6 +302,7 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
         else:
             cu_seqlens_q = None
             cu_seqlens_kv = None
+            cu_seqlens_q_cpu = None
 
         # Input projection
         nvtx_range_push(suffix="in_proj")
@@ -320,12 +344,16 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
             nvtx_range_pop(suffix="pre_gated_delta_rule")
 
         nvtx_range_push(suffix="gated_delta_rule")
+        gdr_extra_kwargs = {}
+        if self.gdn_backend == "fla" and cu_seqlens_q_cpu is not None and cu_seqlens_q_cpu.device.type == "cpu":
+            gdr_extra_kwargs["cu_seqlens_cpu"] = cu_seqlens_q_cpu
         core_attn_out, _ = self.gated_delta_rule(
             **kernel_inputs,
             initial_state=None,
             output_final_state=False,
             use_qk_l2norm_in_kernel=False,
             cu_seqlens=cu_seqlens_q,
+            **gdr_extra_kwargs,
         )
         nvtx_range_pop(suffix="gated_delta_rule")
 
